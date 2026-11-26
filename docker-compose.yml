@@ -1,0 +1,309 @@
+# Jitsi Meet — PRODUCAO. Quatro servicos, porque o Jitsi e quatro processos:
+#
+#   web      nginx + a interface; e a unica imagem que construimos (Dockerfile)
+#   prosody  XMPP; e QUEM VERIFICA O JWT que a plataforma emite
+#   jicofo   escolhe a ponte e distribui os participantes
+#   jvb      a ponte de midia; o unico que precisa de porta no host (UDP 10000)
+#
+# ==========================================================================
+# DUAS COISAS ERRAM PRIMEIRO, E NENHUMA DAS DUAS DA ERRO VISIVEL
+# ==========================================================================
+# 1. JVB_ADVERTISE_IPS com o IP errado: a sala abre, os nomes aparecem, e
+#    ninguem ve ninguem. O JVB anuncia aos navegadores o endereco por onde
+#    mandar a midia; dentro do container ele so conhece o IP da rede Docker.
+#    Tem de ser o IP PUBLICO do servidor.
+# 2. Versoes misturadas entre os quatro servicos. Por isso ha um unico
+#    JITSI_TAG, usado nos quatro — inclusive no build da web.
+#
+# A aplicacao NAO fala com estes containers: ela so assina um JWT. Quem
+# conversa com o Jitsi e o navegador do paciente e o do medico. Nao ha, e nao
+# deve haver, rede compartilhada com o app.
+
+services:
+
+  # ==========================================================================
+  # web — interface. Atras do Traefik, sem TLS proprio.
+  # ==========================================================================
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        JITSI_TAG: "${JITSI_TAG:?fixe a versao da imagem, por exemplo stable-10008}"
+        # Nome exibido na aba, nas notificacoes e na tela de erro. Gravado na
+        # imagem: trocar exige `docker compose up -d --build`.
+        APP_NAME: "${APP_NAME:-Cyberic Technologies}"
+    image: cyberic-jitsi-web:${JITSI_TAG}
+    restart: unless-stopped
+
+    # SEM `ports:`. O Traefik alcanca a web pela rede dele. Publicar 80 aqui
+    # abriria a porta na internet passando por cima do ufw — a regra do Docker
+    # entra na cadeia DOCKER, avaliada antes do firewall.
+    environment:
+      TZ: America/Sao_Paulo
+
+      PUBLIC_URL: https://${JITSI_DOMAIN:?defina JITSI_DOMAIN}
+      XMPP_SERVER: prosody
+      XMPP_BOSH_URL_BASE: http://prosody:5280
+      XMPP_DOMAIN: ${JITSI_DOMAIN}
+      XMPP_MUC_DOMAIN: muc.${JITSI_DOMAIN}
+      XMPP_GUEST_DOMAIN: guest.${JITSI_DOMAIN}
+      XMPP_RECORDER_DOMAIN: recorder.${JITSI_DOMAIN}
+
+      # Ninguem entra sem token. `ENABLE_GUESTS=0` e o que fecha a porta: com
+      # convidado ligado, prosody aceitaria entrada anonima em qualquer sala e
+      # o JWT viraria enfeite.
+      ENABLE_AUTH: 1
+      ENABLE_GUESTS: 0
+      AUTH_TYPE: jwt
+
+      # A raiz do dominio nao oferece "crie uma reuniao": as salas sao criadas
+      # pela plataforma, com nome derivado da consulta.
+      ENABLE_WELCOME_PAGE: 0
+      ENABLE_CLOSE_PAGE: 0
+
+      # O HTTPS e do Traefik. Ligar TLS aqui criaria um segundo caminho ate a
+      # mesma sala, esse sem os cabecalhos do proxy.
+      DISABLE_HTTPS: 1
+      ENABLE_HTTP_REDIRECT: 0
+      ENABLE_LETSENCRYPT: 0
+
+      ENABLE_COLIBRI_WEBSOCKET: 1
+      ENABLE_XMPP_WEBSOCKET: 1
+
+    # O ALIAS E O QUE FAZ O DOMINIO FUNCIONAR.
+    #
+    # O EasyPanel nao roteia por label do Docker: ele escreve configuracao de
+    # arquivo para o Traefik (`/etc/easypanel/traefik/config/main.yaml`) com um
+    # destino fixo, `http://<projeto>_<servico>_<servico-compose>:80/` — tudo
+    # com UNDERSCORE, no estilo do Compose v1. O Compose v2 nomeia o container
+    # com hifen (`<projeto>_jitsi-web-1`) e da ao servico o alias `web`, de
+    # modo que o nome que o Traefik procura nao resolve e a resposta e 502 com
+    # todos os containers de pe e saudaveis.
+    #
+    # O alias abaixo e esse nome. Confira o valor real em:
+    #   grep -A6 '"<projeto>_<servico>-0": {' /etc/easypanel/traefik/config/main.yaml
+    networks:
+      jitsi: {}
+      traefik:
+        aliases:
+          - ${PAINEL_ALIAS_WEB:?defina PAINEL_ALIAS_WEB — <projeto>_<servico>_web do painel}
+
+    depends_on:
+      - prosody
+
+    # SEM labels de Traefik aqui, e nao adianta acrescentar: o painel nao usa o
+    # provider do Docker, entao nenhuma label deste container e lida. O
+    # roteamento inteiro dele vem do arquivo citado acima, a partir do dominio
+    # cadastrado na interface (host, servico `web`, porta 80).
+    #
+    # Num VPS com Traefik proprio, sem painel, ai sim as labels valem: elas
+    # substituem o alias, e o `aliases` acima deixa de ser necessario.
+    #
+    #   labels:
+    #     traefik.enable: "true"
+    #     traefik.docker.network: ${TRAEFIK_NETWORK}
+    #     traefik.http.routers.jitsi.rule: Host(`${JITSI_DOMAIN}`)
+    #     traefik.http.routers.jitsi.entrypoints: ${TRAEFIK_ENTRYPOINT}
+    #     traefik.http.routers.jitsi.tls: "true"
+    #     traefik.http.routers.jitsi.tls.certresolver: ${TRAEFIK_CERTRESOLVER}
+    #     traefik.http.services.jitsi.loadbalancer.server.port: "80"
+
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  # ==========================================================================
+  # prosody — XMPP e verificacao do JWT
+  # ==========================================================================
+  # E aqui que o token da plataforma e aceito ou recusado. Os tres valores
+  # abaixo tem de casar EXATAMENTE com o `.env` da aplicacao (INTEGRACAO.md):
+  #
+  #   JWT_APP_ID     <- JITSI_APP_ID      (claim iss)
+  #   JWT_APP_SECRET <- JITSI_APP_SECRET  (segredo HS256)
+  #   XMPP_DOMAIN    <- JITSI_XMPP_DOMAIN (claim sub)
+  #
+  # O `sub` so e conferido porque JWT_ENABLE_DOMAIN_VERIFICATION esta ligado.
+  # Se um dia o dominio XMPP voltar ao padrao `meet.jitsi`, `JITSI_XMPP_DOMAIN`
+  # no `.env` da aplicacao muda junto — senao todo token passa a ser recusado e
+  # a tela mostra apenas "falha de autenticacao".
+  prosody:
+    image: jitsi/prosody:${JITSI_TAG}
+    restart: unless-stopped
+
+    expose:
+      - "5222"
+      - "5280"
+      - "5347"
+
+    environment:
+      TZ: America/Sao_Paulo
+
+      XMPP_DOMAIN: ${JITSI_DOMAIN}
+      XMPP_AUTH_DOMAIN: auth.${JITSI_DOMAIN}
+      XMPP_MUC_DOMAIN: muc.${JITSI_DOMAIN}
+      XMPP_INTERNAL_MUC_DOMAIN: internal-muc.${JITSI_DOMAIN}
+      XMPP_GUEST_DOMAIN: guest.${JITSI_DOMAIN}
+      XMPP_RECORDER_DOMAIN: recorder.${JITSI_DOMAIN}
+      PUBLIC_URL: https://${JITSI_DOMAIN}
+
+      ENABLE_AUTH: 1
+      ENABLE_GUESTS: 0
+      AUTH_TYPE: jwt
+      JWT_APP_ID: ${JITSI_APP_ID:?defina JITSI_APP_ID — igual ao da aplicacao}
+      JWT_APP_SECRET: ${JITSI_APP_SECRET:?defina JITSI_APP_SECRET — igual ao da aplicacao}
+      JWT_ACCEPTED_ISSUERS: ${JITSI_APP_ID}
+      JWT_ACCEPTED_AUDIENCES: ${JITSI_AUD:-${JITSI_APP_ID}}
+      JWT_ENABLE_DOMAIN_VERIFICATION: 1
+      # Token vazio NUNCA e aceito: e o equivalente a deixar a sala aberta.
+      JWT_ALLOW_EMPTY: 0
+
+      JICOFO_AUTH_USER: focus
+      JICOFO_AUTH_PASSWORD: ${JICOFO_AUTH_PASSWORD:?gere com openssl rand -hex 16}
+      JVB_AUTH_USER: jvb
+      JVB_AUTH_PASSWORD: ${JVB_AUTH_PASSWORD:?gere com openssl rand -hex 16}
+
+      # Sem gravacao: nao ha jibri neste stack.
+      ENABLE_RECORDING: 0
+      ENABLE_LOBBY: 0
+
+    volumes:
+      - prosody_config:/config
+      - prosody_plugins:/prosody-plugins-custom
+
+    networks:
+      - jitsi
+
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  # ==========================================================================
+  # jicofo — conferencia
+  # ==========================================================================
+  jicofo:
+    image: jitsi/jicofo:${JITSI_TAG}
+    restart: unless-stopped
+
+    environment:
+      TZ: America/Sao_Paulo
+
+      XMPP_SERVER: prosody
+      XMPP_DOMAIN: ${JITSI_DOMAIN}
+      XMPP_AUTH_DOMAIN: auth.${JITSI_DOMAIN}
+      XMPP_INTERNAL_MUC_DOMAIN: internal-muc.${JITSI_DOMAIN}
+      XMPP_MUC_DOMAIN: muc.${JITSI_DOMAIN}
+
+      JICOFO_AUTH_USER: focus
+      JICOFO_AUTH_PASSWORD: ${JICOFO_AUTH_PASSWORD}
+
+      # Quem e moderador vem do claim `context.user.moderator` do token: o
+      # medico entra como owner, o paciente como member. O jicofo nao promove
+      # ninguem por conta propria.
+      ENABLE_AUTH: 1
+      AUTH_TYPE: jwt
+
+      ENABLE_RECORDING: 0
+
+    volumes:
+      - jicofo_config:/config
+
+    networks:
+      - jitsi
+
+    depends_on:
+      - prosody
+
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  # ==========================================================================
+  # jvb — ponte de midia. O UNICO com porta no host.
+  # ==========================================================================
+  # 10000/udp precisa estar aberto no firewall do provedor. Nao passa pelo
+  # Traefik: e midia RTP, nao HTTP.
+  jvb:
+    image: jitsi/jvb:${JITSI_TAG}
+    restart: unless-stopped
+
+    # Paineis como o EasyPanel avisam que `ports` "pode conflitar". Aqui o
+    # aviso e para ignorar: e midia RTP em UDP, nao HTTP, e nenhum proxy
+    # reverso a encaminha. Sem esta porta no host a sala abre com os nomes na
+    # tela e o video fica preto. Se o painel tiver campo proprio de portas,
+    # declare 10000/udp la — existir no host nao e opcional.
+    ports:
+      - "${JVB_PORT:-10000}:${JVB_PORT:-10000}/udp"
+
+    environment:
+      TZ: America/Sao_Paulo
+
+      XMPP_SERVER: prosody
+      XMPP_DOMAIN: ${JITSI_DOMAIN}
+      XMPP_AUTH_DOMAIN: auth.${JITSI_DOMAIN}
+      XMPP_INTERNAL_MUC_DOMAIN: internal-muc.${JITSI_DOMAIN}
+      JVB_AUTH_USER: jvb
+      JVB_AUTH_PASSWORD: ${JVB_AUTH_PASSWORD}
+
+      JVB_PORT: ${JVB_PORT:-10000}
+
+      # O endereco que o JVB anuncia aos navegadores. Ver o aviso no topo: e o
+      # IP PUBLICO do servidor, nao o da rede Docker. Errado aqui, a chamada
+      # conecta e fica preta.
+      JVB_ADVERTISE_IPS: ${JVB_ADVERTISE_IPS:?IP publico do servidor}
+
+      # Fallback TCP desligado: o caminho e UDP 10000 mais o websocket do
+      # colibri, que a web serve atraves do Traefik.
+      JVB_TCP_HARVESTER_DISABLED: "true"
+      JVB_ENABLE_APIS: colibri,rest
+
+    volumes:
+      - jvb_config:/config
+
+    networks:
+      - jitsi
+
+    depends_on:
+      - prosody
+
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+networks:
+  # SEM `name:` de proposito. O Compose prefixa com o nome do projeto
+  # (`<projeto>_jitsi`), e o painel ja define o projeto. Nome fixo colidiria
+  # com outra stack Jitsi no mesmo host.
+  #
+  # So a `web` esta tambem na rede do Traefik. prosody, jicofo e jvb ficam
+  # apenas aqui: ninguem de fora precisa alcanca-los (a midia do jvb sai pela
+  # porta UDP do host), e na rede compartilhada o nome `prosody` poderia
+  # resolver para o container de outro projeto.
+  jitsi:
+    driver: bridge
+  # A rede onde o Traefik ja roda. `external` porque quem a cria e o stack do
+  # proxy: declara-la aqui criaria uma segunda rede, e o roteamento nao
+  # acharia a web.
+  traefik:
+    name: ${TRAEFIK_NETWORK:-easypanel}
+    external: true
+
+# Tambem sem `name:`, pelo mesmo motivo da rede: ficam `<projeto>_prosody_config`
+# etc. Nada aqui e estado a preservar — tudo e regerado do ambiente no boot.
+volumes:
+  prosody_config:
+  prosody_plugins:
+  jicofo_config:
+  jvb_config:
